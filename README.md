@@ -1,38 +1,103 @@
-# AI incident log analyzer
+# Incident log analyzer
 
-Sends a production log to an AI model and writes a short, structured incident report (`report.md`).
+Analyzes a production log and writes a structured incident report: what happened, why it likely happened, and which
+database-related signals support that. It runs offline: no AI, network or token is needed.
 
 ## Run
-Requires Python 3.8+
-#### You need an API token to run the script.
+Requires Python 3.8 or later. There is nothing to install.
 
 ```bash
-cd ai_log_analyze
-export API_TOKEN=<token>
-python3 analyze.py                 # analyzes it_task_log.log
+python3 local_analyze.py                          # it_task_log.log -> report_local.md, report_local.json
+python3 local_analyze.py other.log -o out.md      # another log -> out.md, out.json
+python3 local_analyze.py app.log db.log.gz        # several logs, merged by time
 ```
 
-```bash
-python3 analyze.py other.log -o out.md
-python3 analyze.py --json   # creates report.md and report.json 
-```
+A sample result is included: [report_local.md](report_local.md). `--help` lists all options.
 
-- Takes about 30 seconds. Log size limit: 150 KB. Usage limit: 20 requests per day, 1 per second.
+## Report contents
+
+| Section | What it shows |
+|---|---|
+| Incident Summary | What likely happened, per incident episode |
+| Key Findings | What happened, affected services, severity, cause or symptom, log lines as evidence |
+| Probable Cause | Most likely explanation and alternatives, with evidence for and against |
+| Impact | Affected services, how the problem spread, requests to re-check |
+| Timeline | Key moments in order |
+| Ruled Out and Noise | Signals that were set aside |
+| Uncertainty | What cannot be determined from the logs |
+| Next Steps | What to check in the infrastructure |
+
 
 ## How it works
-`analyze.py` -> APIGW `https://incident-ai.trussardiops.click/analyze` -> AI model -> report.
+
+1. Parses the log: plain text, JSON lines, logfmt, syslog, PostgreSQL, MySQL and nginx formats.
+2. Extracts signals: errors, retries, timeouts, connection and lock problems, crashes, disk errors, backlog.
+3. Groups signals into incident episodes and compares metrics with their values before the incident.
+4. Separates cause from symptoms:
+
+   | Signal | Reported as |
+   |---|---|
+   | Failure on the database itself (connections, crash, locks, storage) | Probable cause |
+   | Application errors when using the database | Symptom: direct database client |
+   | Gateway errors and slow upstream calls | Symptom: user-facing |
+   | Retries, queues and lag | Symptom: downstream |
+
+5. Ranks probable causes and lists what the log cannot show.
 
 ## AI usage
-- **Tool:** GitHub Copilot with Claude Sonnet. Used for planning, implementation and testing.
-The infrastructure was created with Terraform:
-- API Gateway REST API with a custom domain (Route53 + ACM certificate)
-- Lambda authorizer: Bearer token stored in AWS Secrets Manager, valid for 48 hours
-- Usage plan: 20 requests/day, 1 request/second; request size limit 150 KB
-- Lambda analyzer calling Amazon Bedrock (Claude Sonnet)
 
-## Adjustments made during development
-1. **Too long JSON:** the first version returned a large JSON that was hard to read and hard to understand. It was restructured into a Markdown report with only the critical information.
-2. **Poorly formatted Markdown:** all details (service, evidence) were on one line. Restructured into sections, a services table and bullet lists, and shortened the text.
-3. **Too technical language:** the summary and the failure reasons had too many technical parameters. The text was rewritten in simpler language, so the report is easier to understand, and it still keeps all technical information.
-4. **Missing data check:** the report said that some transactions could have failed and not been written to the database. A separate section was added for such cases, because they can be critical and need verification.
-5. **API Gateway timeout:** the maximum API Gateway integration timeout is 29 s, which is not enough for Sonnet. The AWS Service Quota was increased to 60 s.
+| Tool | Where it was used |
+|---|---|
+| Claude Code (Claude Sonnet 5.5) | Writing and testing the local analyzer |
+
+### What worked
+
+- Turning the analysis into explicit rules made the report reproducible, with each finding backed by log lines.
+- Test logs in other formats exposed assumptions that the sample log did not.
+
+### What did not work, and what was changed
+
+| Problem | Change |
+|---|---|
+| The first local draft missed `ord-51108`: payment authorized, order never confirmed | Added a check for requests that are missing their normal final step |
+| The first local draft listed client lock errors as a cause | Reported as symptoms when the database logged the lock |
+| Unexpected values in a log could crash the local draft | Added input checks and tests with malformed lines |
+
+### How the AI output was checked
+
+- Findings were compared with the raw log lines.
+- `python3 local_analyze.py --selftest` runs the built-in checks on sample logs in several formats.
+
+## Supported logs and known limitations
+
+The analyzer is not tied to the sample log or its service names, but it does not handle every log.
+
+**Works:** one record per line, such as `timestamp LEVEL service message`, JSON lines, logfmt, syslog, PostgreSQL,
+MySQL and nginx formats. Stack traces are attached to their record.
+
+**Does not work:**
+
+| Input | Result |
+|---|---|
+| CSV | Misread: services can be wrong, with no clear warning |
+| Multi-line (pretty-printed) JSON | Rejected |
+| Kubernetes (klog), Ruby/Rails and Apache error logs, day-first dates (`02/05/2026`) | Not recognised; rejected if the file has nothing else |
+
+**Limitations:**
+
+- Detection relies on known English message patterns. Other wording is reported as "Other errors and slowness".
+- Causes are hypotheses based on patterns and timing, not proof.
+- If only the application reports "too many connections", the probable cause does not name the connection limit.
+- A single "ready for connections" line can be reported as a database crash or restart.
+- Comparing a metric with normal behaviour needs at least three values from outside the incidents.
+- At most six episodes are described in detail.
+- Timestamps without a time zone are read as UTC.
+- Only common password and token formats are masked. Review a report before sharing it.
+
+## Files
+
+| Path | Contents |
+|---|---|
+| `local_analyze.py` | Local analyzer |
+| `it_task_log.log` | Sample log |
+| `report_local.md`, `report_local.json` | Sample result |

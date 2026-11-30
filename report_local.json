@@ -1,0 +1,729 @@
+{
+  "meta": {
+    "sources": [
+      "it_task_log.log"
+    ],
+    "window": [
+      "2026-03-27T14:00:02.968Z",
+      "2026-03-27T14:31:24.936Z"
+    ],
+    "services": [
+      "api-gateway",
+      "order-service",
+      "payment-service",
+      "inventory-service",
+      "notification-service",
+      "billing-worker",
+      "postgres-primary",
+      "kubelet",
+      "redis-cache",
+      "ingress-controller"
+    ],
+    "database_engine": "PostgreSQL",
+    "parsing": {
+      "lines": 521,
+      "records": 510,
+      "continuation_lines": 11,
+      "unparsed": 0,
+      "unparsed_examples": [],
+      "out_of_order": 0,
+      "synthetic_time": false,
+      "no_year": false
+    }
+  },
+  "severity": "critical",
+  "incident_summary": [
+    "2 separate degradation episodes between 14:04:42 and 14:30:31.",
+    "Episode 1 (14:04:42–14:11:41): postgres-primary ran short of connections (peak 100/100 connections, 31 clients waiting, throughput down 53%); order-service, payment-service, inventory-service, billing-worker, api-gateway and notification-service showed knock-on effects, with 6 5xx responses. Best explanation (likely, not confirmed): Connections on postgres-primary were held longer than normal (slow statements, blocking or long/idle transactions) until the connection limit was reached and clients queued.",
+    "Episode 2 (14:29:23–14:30:31): postgres-primary crashed or was killed and was back after about 54s; payment-service, order-service, api-gateway, inventory-service, notification-service and billing-worker showed knock-on effects, with 3 5xx responses. Best explanation (likely, not confirmed): postgres-primary stopped abruptly (process crash or forced kill); every open session was lost and clients failed until it came back.",
+    "The database side did not return to its baseline between episodes, so a link between them is possible but unproven."
+  ],
+  "episodes": [
+    {
+      "episode": 1,
+      "start": "14:04:42",
+      "end": "14:11:41",
+      "origin": "postgres-primary",
+      "headline": "postgres-primary ran short of connections (peak 100/100 connections, 31 clients waiting, throughput down 53%)",
+      "anomalies": 128
+    },
+    {
+      "episode": 2,
+      "start": "14:29:23",
+      "end": "14:30:31",
+      "origin": "postgres-primary",
+      "headline": "postgres-primary crashed or was killed and was back after about 54s",
+      "anomalies": 30
+    }
+  ],
+  "key_findings": [
+    {
+      "episode": 1,
+      "group": "saturation",
+      "title": "Database connection saturation",
+      "kind": "probable cause (proximate)",
+      "severity": "critical",
+      "services": [
+        "postgres-primary"
+      ],
+      "what_happened": "postgres-primary reached 100/100 connections at 14:08:22; up to 31 clients were waiting; against baseline: postgres-primary waiting_clients 0 → 31; postgres-primary idle_connections 48.5 → 0; postgres-primary txn_per_s 108 → 51; postgres-primary active_connections 30 → 100. Pressure was visible between 14:05:02 and 14:10:59 (5m57s). Connections rose while throughput fell, which suggests they were held longer rather than doing more work. Waiting clients were back to 0 at 14:12:11 with no database restart logged.",
+      "evidence": [
+        "L152 2026-03-27T14:05:02.164Z WARN postgres-primary db_cluster=orders-payments active_connections=44 idle_connections=28 waiting_clients=3 txn_per_s=101",
+        "L290 2026-03-27T14:08:22.018Z WARN postgres-primary db_cluster=orders-payments active_connections=100 idle_connections=0 waiting_clients=31 txn_per_s=51",
+        "L392 2026-03-27T14:10:59.104Z INFO postgres-primary db_cluster=orders-payments active_connections=63 idle_connections=18 waiting_clients=1 txn_per_s=91"
+      ],
+      "occurrences": 13,
+      "first_seen": "14:05:02",
+      "last_seen": "14:10:59",
+      "id": 1
+    },
+    {
+      "episode": 2,
+      "group": "crash",
+      "title": "postgres-primary crash / forced restart",
+      "kind": "probable cause (proximate)",
+      "severity": "critical",
+      "services": [
+        "postgres-primary"
+      ],
+      "what_happened": "postgres-primary failed at 14:29:23: \"terminating connection because of crash of another server process\". 15s later (14:29:38) a kill/OOM line followed: \"systemd[1]: postgresql.service: Main process exited, code=killed status=9/KILL\". It was ready again at 14:30:17 (about 54s of disruption). Last metrics line before the failure (14:28:27): active_connections=53, idle_connections=29, waiting_clients=0, txn_per_s=81.",
+      "evidence": [
+        "L467 2026-03-27T14:29:23.936Z ERROR postgres-primary terminating connection because of crash of another server process",
+        "L475 2026-03-27T14:29:38.936Z WARN postgres-primary systemd[1]: postgresql.service: Main process exited, code=killed, status=9/KILL",
+        "L498 2026-03-27T14:30:17.936Z INFO postgres-primary database system is ready to accept connections"
+      ],
+      "occurrences": 11,
+      "first_seen": "14:29:23",
+      "last_seen": "14:30:18",
+      "id": 2
+    },
+    {
+      "episode": null,
+      "group": "data_risk",
+      "title": "Possible data inconsistency from interrupted work",
+      "kind": "risk",
+      "severity": "high",
+      "services": [
+        "api-gateway",
+        "order-service",
+        "payment-service",
+        "billing-worker"
+      ],
+      "what_happened": "12 items (requests or jobs) failed or were never confirmed; 4 succeeded only after a retry (check for duplicate side effects). The logs cannot show whether the database transaction or an external side effect completed. Examples: req-84084 (ord-51108, pay-7718), req-84172 (ord-51121) and req-84175 (ord-51122) (full list under Impact).",
+      "evidence": [
+        "L157 {\"ts\":\"2026-03-27T14:05:11.316Z\",\"level\":\"WARN\",\"service\":\"api-gateway\",\"request_id\":\"req-84084\",\"method\":\"POST\",\"path\":\"/v1/orders\",\"msg\":\"slow upstream response\",\"upstream\":\"payment-service\",\"latency_ms\":1855,\"status\":202}",
+        "L173 2026-03-27T14:05:42.391Z ERROR order-service request_id=req-84175 order_id=ord-51122 failed to persist order error=\"pq: connection reset by peer\"",
+        "L188 2026-03-27T14:06:08.476Z ERROR payment-service request_id=req-84183 order_id=ord-51123 java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 3000ms."
+      ],
+      "occurrences": 13,
+      "first_seen": "14:05:11",
+      "last_seen": "14:29:58",
+      "id": 3
+    },
+    {
+      "episode": 1,
+      "group": "client_drop",
+      "title": "Database saw clients disconnect abnormally",
+      "kind": "contributing / unclear",
+      "severity": "high",
+      "services": [
+        "postgres-primary"
+      ],
+      "what_happened": "11 server-side connection errors on postgres-primary between 14:05:04 and 14:08:23 from 3 client hosts (10.42.5.14, 10.42.7.18 and 10.42.7.22): 3× \"could not receive data from client: Connection timed out\"; 3× \"unexpected EOF on client connection with an open transaction\"; 3× \"could not send data to client: Broken pipe\"; 2× \"could not receive data from client: Connection reset by peer\". 3 dropped a client with a transaction still open, which can keep locks and backends busy. Logs do not show whether these started the trouble or are clients giving up.",
+      "evidence": [
+        "L153 2026-03-27T14:05:04.970Z WARN postgres-primary client=10.42.5.14 db=payments pid=48211 could not receive data from client: Connection timed out",
+        "L178 2026-03-27T14:05:52.235Z ERROR postgres-primary client=10.42.7.18 db=orders pid=48289 could not receive data from client: Connection reset by peer",
+        "L179 2026-03-27T14:05:54.311Z ERROR postgres-primary client=10.42.5.14 db=payments pid=48291 unexpected EOF on client connection with an open transaction"
+      ],
+      "occurrences": 11,
+      "first_seen": "14:05:04",
+      "last_seen": "14:08:23",
+      "id": 4
+    },
+    {
+      "episode": 1,
+      "group": "db_access",
+      "title": "Applications could not use the database (pool waits, timeouts, failed queries)",
+      "kind": "symptom (direct DB client)",
+      "severity": "high",
+      "services": [
+        "order-service",
+        "payment-service"
+      ],
+      "what_happened": "21 database-access warning/errors from order-service and payment-service between 14:04:42 and 14:10:43 (order-service 12, payment-service 9). Main messages: 11× \"db acquire connection slow\"; 3× \"db timeout acquiring connection\"; 2× \"db_latency_ms=N\". Against baseline: order-service db_latency_ms 11 → 293; order-service latency_ms 66 → 1311; payment-service latency_ms 146 → 1189.",
+      "evidence": [
+        "L143 2026-03-27T14:04:42.803Z WARN order-service db acquire connection slow wait_ms=418 pool_in_use=29 pool_idle=1",
+        "L173 2026-03-27T14:05:42.391Z ERROR order-service request_id=req-84175 order_id=ord-51122 failed to persist order error=\"pq: connection reset by peer\"",
+        "L188 2026-03-27T14:06:08.476Z ERROR payment-service request_id=req-84183 order_id=ord-51123 java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 3000ms."
+      ],
+      "occurrences": 21,
+      "first_seen": "14:04:42",
+      "last_seen": "14:10:43",
+      "id": 5
+    },
+    {
+      "episode": 1,
+      "group": "edge",
+      "title": "Failed or slow requests at the entry/upstream layer",
+      "kind": "symptom (user-facing)",
+      "severity": "high",
+      "services": [
+        "api-gateway"
+      ],
+      "what_happened": "7 upstream warnings/errors from api-gateway between 14:05:11 and 14:07:11; 6 5xx responses (HTTP 502 ×2, HTTP 504 ×4); failing upstreams: payment-service ×3, order-service ×3.",
+      "evidence": [
+        "L157 {\"ts\":\"2026-03-27T14:05:11.316Z\",\"level\":\"WARN\",\"service\":\"api-gateway\",\"request_id\":\"req-84084\",\"method\":\"POST\",\"path\":\"/v1/orders\",\"msg\":\"slow upstream response\",\"upstream\":\"payment-service\",\"latency_ms\":1855,\"status\":202}",
+        "L167 {\"ts\":\"2026-03-27T14:05:31.514Z\",\"level\":\"ERROR\",\"service\":\"api-gateway\",\"request_id\":\"req-84172\",\"method\":\"POST\",\"path\":\"/v1/orders\",\"msg\":\"upstream timeout\",\"upstream\":\"payment-service\",\"timeout_ms\":3000,\"status\":504}",
+        "L239 {\"ts\":\"2026-03-27T14:07:11.188Z\",\"level\":\"ERROR\",\"service\":\"api-gateway\",\"request_id\":\"req-84201\",\"method\":\"POST\",\"path\":\"/v1/orders\",\"msg\":\"upstream timeout\",\"upstream\":\"order-service\",\"timeout_ms\":3000,\"status\":504}"
+      ],
+      "occurrences": 7,
+      "first_seen": "14:05:11",
+      "last_seen": "14:07:11",
+      "id": 6
+    },
+    {
+      "episode": 2,
+      "group": "db_access",
+      "title": "Applications could not use the database (pool waits, timeouts, failed queries)",
+      "kind": "symptom (direct DB client)",
+      "severity": "high",
+      "services": [
+        "payment-service",
+        "order-service"
+      ],
+      "what_happened": "6 database-access warning/errors from payment-service and order-service between 14:29:26 and 14:30:23 (order-service 4, payment-service 2). Main messages: 1× \"charge write failed (server closed the connection unexpectedly)\"; 1× \"finalize failed (pq: server closed the connection unexpectedly)\"; 1× \"db connect failed (dial tcp N.N.N.N:N: connect: connection refused)\". Against baseline: order-service db_latency_ms 11 → 611; order-service latency_ms 66 → 2144.",
+      "evidence": [
+        "L469 2026-03-27T14:29:26.936Z ERROR payment-service request_id=req-84311 order_id=ord-51143 charge write failed error=\"server closed the connection unexpectedly\"",
+        "L470 2026-03-27T14:29:28.936Z ERROR order-service request_id=req-84311 order_id=ord-51143 finalize failed error=\"pq: server closed the connection unexpectedly\"",
+        "L501 2026-03-27T14:30:23.936Z WARN order-service request_id=req-84318 order_id=ord-51146 stage=validate items=1 db_latency_ms=611 cache_hit=false"
+      ],
+      "occurrences": 6,
+      "first_seen": "14:29:26",
+      "last_seen": "14:30:23",
+      "id": 7
+    },
+    {
+      "episode": 2,
+      "group": "edge",
+      "title": "Failed or slow requests at the entry/upstream layer",
+      "kind": "symptom (user-facing)",
+      "severity": "high",
+      "services": [
+        "api-gateway"
+      ],
+      "what_happened": "3 upstream warnings/errors from api-gateway between 14:29:30 and 14:30:01; 3 5xx responses (HTTP 502 ×2, HTTP 504 ×1); failing upstreams: order-service ×2, payment-service ×1.",
+      "evidence": [
+        "L471 {\"ts\":\"2026-03-27T14:29:30.936Z\",\"level\":\"ERROR\",\"service\":\"api-gateway\",\"request_id\":\"req-84311\",\"method\":\"POST\",\"path\":\"/v1/orders\",\"msg\":\"upstream error\",\"upstream\":\"order-service\",\"status\":502,\"error\":\"connection terminated\"}",
+        "L488 {\"ts\":\"2026-03-27T14:30:01.936Z\",\"level\":\"ERROR\",\"service\":\"api-gateway\",\"request_id\":\"req-84315\",\"method\":\"POST\",\"path\":\"/v1/orders\",\"msg\":\"upstream error\",\"upstream\":\"payment-service\",\"status\":502,\"error\":\"database unavailable\"}"
+      ],
+      "occurrences": 3,
+      "first_seen": "14:29:30",
+      "last_seen": "14:30:01",
+      "id": 8
+    },
+    {
+      "episode": null,
+      "group": "residual",
+      "title": "Degradation persisted between episodes",
+      "kind": "contributing / unclear",
+      "severity": "medium",
+      "services": [
+        "order-service",
+        "postgres-primary",
+        "api-gateway",
+        "inventory-service",
+        "payment-service"
+      ],
+      "what_happened": "Between episode 1 and 2 (17m42s) the system did not return to its starting level. Typical values then vs baseline: postgres-primary active_connections 30 → 57.5; order-service db_latency_ms 11 → 61; inventory-service lag_ms 25.5 → 739; order-service latency_ms 66 → 979; api-gateway latency_ms 56 → 579. 5 isolated warnings occurred in that window.",
+      "evidence": [
+        "L399 2026-03-27T14:11:47.936Z INFO order-service request_id=req-84253 order_id=ord-51135 state=confirmed total_cents=2699 latency_ms=1379",
+        "L401 2026-03-27T14:12:11.936Z INFO postgres-primary db_cluster=orders-payments active_connections=58 idle_connections=24 waiting_clients=0 txn_per_s=89",
+        "L407 2026-03-27T14:14:06.936Z WARN order-service request_id=req-84258 order_id=ord-51136 stage=validate items=1 db_latency_ms=189 cache_hit=false"
+      ],
+      "occurrences": 9,
+      "first_seen": "14:11:47",
+      "last_seen": "14:25:15",
+      "id": 9
+    },
+    {
+      "episode": 1,
+      "group": "backlog",
+      "title": "Retries, backlog, lag and slowness downstream",
+      "kind": "symptom (downstream)",
+      "severity": "medium",
+      "services": [
+        "inventory-service",
+        "billing-worker",
+        "notification-service",
+        "payment-service"
+      ],
+      "what_happened": "26 retries and 50 backlog/lag/latency messages between 14:04:54 and 14:11:41 from inventory-service, billing-worker, notification-service and payment-service: 9× \"queue depth updated\"; 8× \"backlog growing\"; 5× \"retrying queue_depth=N (payment-service timeout)\". Against baseline: inventory-service lag_ms 25.5 → 1467; billing-worker queue_depth 1 → 45; notification-service latency_ms 84 → 1422; billing-worker duration_ms 194 → 2440. Stated retry reasons: \"payment-service timeout\" ×5, \"downstream timeout\" ×5, \"db timeout acquiring connection\" ×4, \"upstream timeout\" ×3.",
+      "evidence": [
+        "L148 2026-03-27T14:04:54.851Z WARN inventory-service request_id=req-84079 order_id=ord-51107 reservation write latency high sku=sku-22 lag_ms=412",
+        "L156 2026-03-27T14:05:09.633Z WARN billing-worker job_id=job-6111 invoice_id=inv-9111 attempt=1 retrying reason=\"payment-service latency high\" backoff_ms=500 queue_depth=2",
+        "L169 2026-03-27T14:05:34.857Z WARN notification-service request_id=req-84172 order_id=ord-51121 delivery deferred reason=\"order state pending\" queue_delay_ms=2210"
+      ],
+      "occurrences": 76,
+      "first_seen": "14:04:54",
+      "last_seen": "14:11:41",
+      "id": 10
+    },
+    {
+      "episode": 2,
+      "group": "backlog",
+      "title": "Retries, backlog, lag and slowness downstream",
+      "kind": "symptom (downstream)",
+      "severity": "medium",
+      "services": [
+        "inventory-service",
+        "notification-service",
+        "billing-worker",
+        "payment-service"
+      ],
+      "what_happened": "4 retries and 6 backlog/lag/latency messages between 14:29:32 and 14:30:31 from inventory-service, notification-service, billing-worker and payment-service: 1× \"reservation state unknown (order finalization interrupted)\"; 1× \"delivery deferred (order finalization interrupted)\"; 1× \"retrying queue_depth=N (database connection lost)\". Against baseline: inventory-service lag_ms 25.5 → 1633; billing-worker queue_depth 1 → 7; notification-service latency_ms 84 → 988. Stated retry reasons: \"database connection lost\" ×1, \"connection refused\" ×1, \"database system is starting up\" ×1.",
+      "evidence": [
+        "L472 2026-03-27T14:29:32.936Z WARN inventory-service request_id=req-84311 order_id=ord-51143 reservation state unknown sku=sku-44 reason=\"order finalization interrupted\"",
+        "L473 2026-03-27T14:29:34.936Z WARN notification-service request_id=req-84311 order_id=ord-51143 delivery deferred reason=\"order finalization interrupted\" queue_delay_ms=912",
+        "L474 2026-03-27T14:29:36.936Z WARN billing-worker job_id=job-6148 invoice_id=inv-9148 attempt=1 retrying reason=\"database connection lost\" backoff_ms=1000 queue_depth=3"
+      ],
+      "occurrences": 10,
+      "first_seen": "14:29:32",
+      "last_seen": "14:30:31",
+      "id": 11
+    }
+  ],
+  "probable_cause": {
+    "most_likely": [
+      {
+        "likelihood": "likely",
+        "statement": "Connections on postgres-primary were held longer than normal (slow statements, blocking or long/idle transactions) until the connection limit was reached and clients queued.",
+        "evidence_for": [
+          "postgres-primary ran short of connections (peak 100/100 connections, 31 clients waiting, throughput down 53%)",
+          "database throughput fell from 108 to 51 while connections were high",
+          "3 clients disconnected with a transaction still open"
+        ],
+        "evidence_against_or_missing": [
+          "no lock or deadlock messages",
+          "no server-side slow-statement lines"
+        ],
+        "how_to_verify": "pg_stat_activity / processlist history, lock waits and transaction age for the window.",
+        "episode": 1,
+        "id": 1
+      },
+      {
+        "likelihood": "likely",
+        "statement": "postgres-primary stopped abruptly (process crash or forced kill); every open session was lost and clients failed until it came back.",
+        "evidence_for": [
+          "crash message at 14:29:23",
+          "kill/OOM message at 14:29:38",
+          "client errors follow in the same episode"
+        ],
+        "evidence_against_or_missing": [
+          "the line that explains why the process died is not present"
+        ],
+        "how_to_verify": "OS journal and database log with full severity for the minutes before the failure.",
+        "episode": 2,
+        "id": 2
+      }
+    ],
+    "alternatives": [
+      {
+        "likelihood": "possible",
+        "statement": "Network instability between application hosts and the database stalled sessions.",
+        "evidence_for": [
+          "11 resets/timeouts/broken pipes seen by the database"
+        ],
+        "evidence_against_or_missing": [
+          "client pool warnings started before the first disconnect",
+          "no network-layer logs in the input"
+        ],
+        "how_to_verify": "TCP retransmits, conntrack/NAT limits and load-balancer idle timeouts on the path.",
+        "episode": 1,
+        "id": 3
+      },
+      {
+        "likelihood": "unlikely",
+        "statement": "Demand exceeded connection capacity (traffic surge, retry storm or oversized client pools).",
+        "evidence_for": [
+          "26 retries added load during the episode"
+        ],
+        "evidence_against_or_missing": [
+          "entry request rate did not rise (3.4 → 3.3 per minute)",
+          "throughput fell instead of rising",
+          "retries began after the database was already under pressure (amplifier, not trigger)"
+        ],
+        "how_to_verify": "Compare request rate, deploys and pool-size settings across all application instances.",
+        "episode": 1,
+        "id": 4
+      },
+      {
+        "likelihood": "possible",
+        "statement": "Trigger A: external kill by the kernel OOM killer, a cgroup memory limit, a watchdog or an operator.",
+        "evidence_for": [
+          "SIGKILL / signal reported"
+        ],
+        "evidence_against_or_missing": [
+          "the kill was logged after the first crash message, so it may be part of the shutdown rather than its start",
+          "no kernel or OOM-killer output"
+        ],
+        "how_to_verify": "dmesg / journalctl -k, container OOMKilled status, host and cgroup memory graphs, audit log.",
+        "episode": 2,
+        "id": 5
+      },
+      {
+        "likelihood": "possible",
+        "statement": "Trigger B: an internal server fault (backend segfault, extension bug, assertion) forced a reinitialisation.",
+        "evidence_for": [
+          "the server reported that a server process crashed"
+        ],
+        "evidence_against_or_missing": [
+          "no 'terminated by signal' line naming the failing process or query"
+        ],
+        "how_to_verify": "Core dumps, extension versions, the query that the failed process was running.",
+        "episode": 2,
+        "id": 6
+      },
+      {
+        "likelihood": "possible",
+        "statement": "Carry-over: pressure left over from episode 1 (memory, stuck sessions) contributed to this failure.",
+        "evidence_for": [
+          "metrics had not returned to baseline: postgres-primary active_connections 30 → 57.5; inventory-service lag_ms 25.5 → 739; order-service latency_ms 66 → 979"
+        ],
+        "evidence_against_or_missing": [
+          "17m42s of calm separates the episodes",
+          "last metrics line before the failure raised no warning"
+        ],
+        "how_to_verify": "Memory and session trends across the whole interval between the episodes.",
+        "episode": 2,
+        "id": 7
+      }
+    ]
+  },
+  "impact": {
+    "services": [
+      {
+        "service": "postgres-primary",
+        "role": "origin (episode 1, 2)",
+        "first_anomaly": "14:05:02",
+        "errors": 12,
+        "warnings": 9,
+        "signals": [
+          "conn_limit",
+          "client_drop",
+          "restart"
+        ]
+      },
+      {
+        "service": "order-service",
+        "role": "symptom: direct DB client",
+        "first_anomaly": "14:04:42",
+        "errors": 6,
+        "warnings": 12,
+        "signals": [
+          "pool",
+          "conn_fail",
+          "slow"
+        ]
+      },
+      {
+        "service": "payment-service",
+        "role": "symptom: direct DB client",
+        "first_anomaly": "14:04:46",
+        "errors": 3,
+        "warnings": 12,
+        "signals": [
+          "pool",
+          "retry",
+          "conn_fail"
+        ]
+      },
+      {
+        "service": "inventory-service",
+        "role": "symptom: downstream",
+        "first_anomaly": "14:04:54",
+        "errors": 0,
+        "warnings": 22,
+        "signals": [
+          "backlog",
+          "slow"
+        ]
+      },
+      {
+        "service": "billing-worker",
+        "role": "symptom: downstream",
+        "first_anomaly": "14:05:09",
+        "errors": 0,
+        "warnings": 47,
+        "signals": [
+          "retry",
+          "backlog"
+        ]
+      },
+      {
+        "service": "api-gateway",
+        "role": "symptom: entry / user-facing",
+        "first_anomaly": "14:05:11",
+        "errors": 9,
+        "warnings": 1,
+        "signals": [
+          "gateway"
+        ]
+      },
+      {
+        "service": "notification-service",
+        "role": "symptom: downstream",
+        "first_anomaly": "14:05:34",
+        "errors": 0,
+        "warnings": 16,
+        "signals": [
+          "backlog",
+          "slow"
+        ]
+      }
+    ],
+    "propagation": [
+      {
+        "episode": 1,
+        "chain": "database: postgres-primary (14:05:02) → direct DB clients: order-service (14:04:42), payment-service (14:04:46) → entry / user-facing: api-gateway (14:05:11) → downstream: inventory-service (14:04:54), billing-worker (14:05:09), notification-service (14:05:34). The first visible symptom (order-service, 14:04:42) precedes the first postgres-primary warning; periodic metrics sampling can explain that, so time order alone does not prove direction.",
+        "example_request": {
+          "request": "req-84172",
+          "steps": [
+            "14:05:27 order-service: db acquire connection slow",
+            "14:05:29 payment-service: db timeout acquiring connection",
+            "14:05:31 api-gateway: upstream timeout",
+            "14:05:33 inventory-service: reservation update delayed awaiting order finalization",
+            "14:05:34 notification-service: delivery deferred (order state pending)",
+            "14:08:05 inventory-service: stale reservation state detected",
+            "14:08:06 notification-service: delivery queue lag detected"
+          ]
+        }
+      },
+      {
+        "episode": 2,
+        "chain": "database: postgres-primary (14:29:23) → direct DB clients: payment-service (14:29:26), order-service (14:29:28) → entry / user-facing: api-gateway (14:29:30) → downstream: inventory-service (14:29:32), notification-service (14:29:34), billing-worker (14:29:36).",
+        "example_request": {
+          "request": "req-84311",
+          "steps": [
+            "14:29:26 payment-service: charge write failed (server closed the connection unexpectedly)",
+            "14:29:28 order-service: finalize failed (pq: server closed the connection unexpectedly)",
+            "14:29:30 api-gateway: upstream error (connection terminated)",
+            "14:29:32 inventory-service: reservation state unknown (order finalization interrupted)",
+            "14:29:34 notification-service: delivery deferred (order finalization interrupted)"
+          ]
+        }
+      }
+    ],
+    "user_facing": "9 HTTP 5xx responses logged (502 ×4, 504 ×5)."
+  },
+  "data_to_recheck": {
+    "unconfirmed": [
+      {
+        "request": "req-84084",
+        "ids": {
+          "order_id": [
+            "ord-51108"
+          ],
+          "payment_id": [
+            "pay-7718"
+          ]
+        },
+        "label": "req-84084 (ord-51108, pay-7718)",
+        "time": "14:05:11",
+        "last_state": "no error, but order-service never logged state=confirmed (100% of normal requests do); last line: notification-service: status=sent latency_ms=211"
+      },
+      {
+        "request": "req-84172",
+        "ids": {
+          "order_id": [
+            "ord-51121"
+          ]
+        },
+        "label": "req-84172 (ord-51121)",
+        "last_state": "api-gateway: upstream timeout",
+        "time": "14:05:31"
+      },
+      {
+        "request": "req-84175",
+        "ids": {
+          "order_id": [
+            "ord-51122"
+          ]
+        },
+        "label": "req-84175 (ord-51122)",
+        "last_state": "notification-service: suppressed (order state unknown)",
+        "time": "14:05:42"
+      },
+      {
+        "request": "req-84183",
+        "ids": {
+          "order_id": [
+            "ord-51123"
+          ]
+        },
+        "label": "req-84183 (ord-51123)",
+        "last_state": "api-gateway: upstream timeout",
+        "time": "14:06:08"
+      },
+      {
+        "request": "req-84188",
+        "ids": {
+          "order_id": [
+            "ord-51124"
+          ]
+        },
+        "label": "req-84188 (ord-51124)",
+        "last_state": "notification-service: suppressed (order create failed)",
+        "time": "14:06:18"
+      },
+      {
+        "request": "req-84194",
+        "ids": {
+          "order_id": [
+            "ord-51125"
+          ]
+        },
+        "label": "req-84194 (ord-51125)",
+        "last_state": "api-gateway: upstream timeout",
+        "time": "14:07:02"
+      },
+      {
+        "request": "req-84201",
+        "ids": {
+          "order_id": [
+            "ord-51126"
+          ]
+        },
+        "label": "req-84201 (ord-51126)",
+        "last_state": "notification-service: suppressed (order not finalized)",
+        "time": "14:07:09"
+      },
+      {
+        "request": "req-84311",
+        "ids": {
+          "order_id": [
+            "ord-51143"
+          ],
+          "payment_id": [
+            "pay-7843"
+          ]
+        },
+        "label": "req-84311 (ord-51143, pay-7843)",
+        "last_state": "inventory-service: reservation state unknown (order finalization interrupted)",
+        "time": "14:29:26"
+      },
+      {
+        "request": "req-84313",
+        "ids": {
+          "order_id": [
+            "ord-51144"
+          ]
+        },
+        "label": "req-84313 (ord-51144)",
+        "last_state": "api-gateway: upstream timeout",
+        "time": "14:29:45"
+      },
+      {
+        "request": "req-84315",
+        "ids": {
+          "order_id": [
+            "ord-51145"
+          ]
+        },
+        "label": "req-84315 (ord-51145)",
+        "last_state": "notification-service: suppressed (order not finalized)",
+        "time": "14:29:58"
+      },
+      {
+        "request": "job-6124",
+        "ids": {
+          "job_id": [
+            "job-6124"
+          ],
+          "invoice_id": [
+            "inv-9124"
+          ]
+        },
+        "label": "job-6124",
+        "last_state": "billing-worker: retrying queue_depth=24 (downstream timeout)",
+        "time": "14:07:05"
+      },
+      {
+        "request": "job-6121",
+        "ids": {
+          "job_id": [
+            "job-6121"
+          ],
+          "invoice_id": [
+            "inv-9121"
+          ]
+        },
+        "label": "job-6121",
+        "last_state": "billing-worker: retrying queue_depth=23 (downstream timeout)",
+        "time": "14:07:15"
+      }
+    ],
+    "retried_successes": [
+      {
+        "label": "req-84214 (ord-51128)",
+        "time": "14:08:51",
+        "line": "L306 2026-03-27T14:08:51.248Z WARN payment-service request_id=req-84214 order_id=ord-51128 authorization succeeded after retry attempt=2 db_wait_ms=1188 amount_cent…"
+      },
+      {
+        "label": "req-84264 (ord-51137)",
+        "time": "14:16:54",
+        "line": "L419 2026-03-27T14:16:54.936Z WARN payment-service request_id=req-84264 order_id=ord-51137 authorization succeeded after retry attempt=2 db_wait_ms=688 amount_cents…"
+      },
+      {
+        "label": "req-84281 (ord-51140)",
+        "time": "14:25:15",
+        "line": "L452 2026-03-27T14:25:15.936Z WARN payment-service request_id=req-84281 order_id=ord-51140 authorization succeeded after retry attempt=2 db_wait_ms=744 amount_cents…"
+      },
+      {
+        "label": "req-84318 (ord-51146)",
+        "time": "14:30:25",
+        "line": "L502 2026-03-27T14:30:25.936Z WARN payment-service request_id=req-84318 order_id=ord-51146 authorization succeeded after retry attempt=3 db_wait_ms=1408 amount_cent…"
+      }
+    ]
+  },
+  "timeline": [
+    "14:04:42 — order-service: episode 1 starts: db acquire connection slow",
+    "14:05:02 — postgres-primary: first database-side signal: active_connections=44 idle_connections=28 waiting_clients=3",
+    "14:05:31 — api-gateway: first 5xx returned to callers",
+    "14:08:22 — postgres-primary: peak connections 100/100",
+    "14:11:41 — inventory-service: last anomaly of episode 1: reserved lag_ms=739",
+    "14:12:11 — postgres-primary: no clients waiting any more",
+    "14:29:23 — postgres-primary: episode 2 starts: terminating connection because of crash of another server process",
+    "14:29:30 — api-gateway: first 5xx returned to callers",
+    "14:29:38 — postgres-primary: systemd[1]: postgresql.service: Main process exited, code=killed status=9/KILL",
+    "14:30:17 — postgres-primary: ready again",
+    "14:30:31 — notification-service: last anomaly of episode 2: status=sent latency_ms=988 queue_delay_ms=1774"
+  ],
+  "ruled_out": [
+    "Noise excluded: notification-service \"delivery attempt failed (connection reset by peer)\" at 14:10:21 — a non-database dependency, recovered on retry (L367 2026-03-27T14:10:21.361Z WARN notification-service delivery attempt failed provider=smtp reason=\"connection reset by pe…).",
+    "kubelet: 22 lines, no warnings or errors (max restart_count 0).",
+    "redis-cache: 39 lines, no warnings or errors (max evictions 0).",
+    "ingress-controller: 22 lines, no warnings or errors.",
+    "5 anomalies outside any episode (background or residual): 2× \"db_latency_ms=N\"; 2× \"authorization succeeded after retry\"; 1× \"reserved lag_ms=N\"."
+  ],
+  "uncertainty": [
+    "The logs do not state a root cause. Causes above are hypotheses ranked from correlation in time.",
+    "Episode 1: what made connections pile up (query, lock, transaction, traffic or network) is not logged.",
+    "Episode 2: which process failed first, why, and who sent any kill signal cannot be determined.",
+    "Whether the 2 episodes share one underlying cause cannot be proven either way.",
+    "Absent from the input (absence is not proof it did not happen): lock/deadlock messages, per-statement durations / slow-query log, kernel or OOM-killer output, disk and I/O metrics.",
+    "postgres-primary metrics are sampled about every 48s; shorter spikes and exact onset are invisible.",
+    "Log density drops after the first episode, so quiet periods may under-report problems.",
+    "Clock skew between components is unknown."
+  ],
+  "next_steps": [
+    "Reconcile first (possible money/data impact): check the 12 unconfirmed and 4 retried items under Impact against the database and any external provider; verify idempotency before replaying.",
+    "Pull database and infrastructure metrics for 14:04:42–14:11:41, 14:29:23–14:30:31: CPU, memory, disk I/O and latency, connections, network errors.",
+    "Find why the process died: `journalctl -k`, `dmesg -T`, `journalctl -u <db-unit>`, container OOMKilled/exit code, core dumps, PostgreSQL log lines containing 'terminated by signal'.",
+    "PostgreSQL: pg_stat_activity (state, wait_event, xact_start), pg_locks blocking chains, pg_stat_statements; enable log_min_duration_statement, log_lock_waits and idle_in_transaction_session_timeout.",
+    "Add up client pool sizes across all instances against the server connection limit; review acquire timeouts, leaks and a connection pooler (e.g. PgBouncer).",
+    "Check the network path: TCP retransmits, conntrack/NAT exhaustion, firewall and load-balancer idle timeouts.",
+    "Confirm queues drained completely; make retries use exponential backoff with jitter and a cap or circuit breaker.",
+    "Correlate with deploys, migrations, batch jobs, cron and configuration changes just before the first anomaly.",
+    "Alert on early signals seen here (connection usage above 80%, waiting clients, pool-acquire latency, queue age, 5xx rate)."
+  ]
+}

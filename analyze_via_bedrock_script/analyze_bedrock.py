@@ -2,8 +2,9 @@
 """Send a log file to the AI incident analyzer and print a short human-readable report.
 
 Usage:
+    export API_URL=https://<your domain>/analyze
     export API_TOKEN=<token you were given>
-    python3 analyze.py [it_task_log.log] [-o report.md] [--json]
+    python3 analyze_bedrock.py [it_task_log.log] [-o report_bedrock.md] [--json]
 
 Python 3.8+, standard library only.
 """
@@ -14,7 +15,7 @@ import sys
 import urllib.error
 import urllib.request
 
-API_URL = "https://incident-ai.trussardiops.click/analyze"
+API_URL = os.environ.get("API_URL", "")
 MAX_LOG_BYTES = 150 * 1024
 SEV_ICON = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "🟢"}
 
@@ -135,10 +136,12 @@ def call_api(token, log_text):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("logfile", nargs="?", default="it_task_log.log")
-    ap.add_argument("-o", "--output", default="report.md", help="report file (default: report.md)")
+    ap.add_argument("-o", "--output", default="report_bedrock.md", help="report file (default: report_bedrock.md)")
     ap.add_argument("--json", action="store_true", help="also save raw JSON next to the report")
     args = ap.parse_args()
 
+    if not API_URL.startswith("https://"):  # the token must never travel unencrypted
+        sys.exit("Set API_URL first (https only):  export API_URL=https://<your domain>/analyze")
     token = os.environ.get("API_TOKEN")
     if not token:
         sys.exit("Set API_TOKEN first:  export API_TOKEN=<token>")
